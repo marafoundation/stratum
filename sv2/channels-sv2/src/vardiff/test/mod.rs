@@ -11,6 +11,7 @@ mod quantisation;
 mod record;
 mod regimes;
 mod relations;
+mod responsive;
 mod sparse_parity;
 mod target_rate;
 mod tau_split;

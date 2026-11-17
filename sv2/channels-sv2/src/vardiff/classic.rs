@@ -368,6 +368,34 @@ pub(crate) const EWMA_TAU_SECS: u64 = 360;
 /// estimator's memories.
 pub(crate) const DISPERSION_TAU_SECS: f64 = 1800.0;
 
+/// Responsive mode ([`VardiffState::responsive`]): the fewest shares, counted at their measured
+/// dispersion, that let a move act on the evidence's size rather than on the fixed step.
+///
+/// The responsive changes act on how far the evidence clears the bar, and a large ratio is not the
+/// same as precise evidence: two minutes after a silence, or a burst of clustered shares at a sparse
+/// rate, read as overwhelming while carrying little information. Sixteen shares put a rate estimate
+/// within about `1/sqrt(16) = 25%`. Counted as `shares / max(1, dispersion)`, so clustered shares count
+/// for less.
+pub(crate) const RESPONSIVE_MIN_EFFECTIVE_SHARES: f64 = 16.0;
+
+/// Responsive mode: the bound on a move that acts on precise evidence, in place of [`MAX_STEP_RATIO`].
+pub(crate) const RESPONSIVE_MAX_STEP_RATIO: f32 = 4.0;
+
+/// Responsive mode: the bound on a fresh start or a restart, which move the whole way to an estimate
+/// taken from a clean window.
+pub(crate) const RESPONSIVE_RESTART_MAX_STEP_RATIO: f32 = 32.0;
+
+/// Responsive mode: a restart needs the last two evaluations' shares to be at least this many times
+/// off the belief, either way...
+pub(crate) const RESPONSIVE_RESTART_MIN_RATIO: f64 = 2.0;
+
+/// ...and this many standard deviations off it, the deviation measured against
+/// `sqrt(expected * max(1, dispersion))`.
+pub(crate) const RESPONSIVE_RESTART_Z: f64 = 6.0;
+
+/// Responsive mode: the restart's window, in evaluation periods.
+const RESPONSIVE_RESTART_WINDOW: u64 = 2;
+
 use super::{
     clock::{Clock, SystemClock},
     error::VardiffError,
@@ -476,6 +504,13 @@ pub struct VardiffState {
     /// alongside the implementation, free to drift from it. Read it with
     /// [`VardiffState::last_threshold_pct`].
     last_threshold_pct: Option<f64>,
+    /// Whether the responsive changes are on. See [`VardiffState::responsive`].
+    responsive: bool,
+    /// Responsive mode: when the current run of same-direction retargets began, for a tightening run
+    /// that began with a restart.
+    run_start_secs: Option<u64>,
+    /// Responsive mode: whether the current retarget run began with a restart.
+    run_from_restart: bool,
     /// Test-only: run the *validated champion's* sparse boundary instead of this one.
     ///
     /// Below [`SPARSE_SPM_SEAM`] the configuration the simulation framework selected does not apply
@@ -569,6 +604,9 @@ impl VardiffState {
             dispersion: 1.0,
             previous_pending_shares: None,
             last_threshold_pct: None,
+            responsive: false,
+            run_start_secs: None,
+            run_from_restart: false,
             #[cfg(test)]
             champion_sparse_boundary: false,
             #[cfg(test)]
@@ -578,6 +616,43 @@ impl VardiffState {
             #[cfg(test)]
             tau_split_secs: None,
         })
+    }
+
+    /// Turns on the responsive changes. Consuming, so a controller is chosen once, at construction.
+    ///
+    /// Off by default, and with them off nothing below changes. They keep the controller's linear core
+    /// -- the EWMA on the share rate, the rescale after a retarget, and every move a part of the way
+    /// toward the estimate -- and change when and how far it moves:
+    ///
+    /// 1. **The step grows with the evidence.** A move takes the usual step fraction times how far the
+    ///    deviation clears the bar, at most the whole way, bounded by [`RESPONSIVE_MAX_STEP_RATIO`]. At
+    ///    the bar it is the usual step. Only for a tightening move with at least
+    ///    [`RESPONSIVE_MIN_EFFECTIVE_SHARES`] effective shares in the last two evaluations, at or above
+    ///    [`SPARSE_SPM_SEAM`]; any other move takes the usual step and bound.
+    /// 2. **A fresh start.** A channel's first evaluation seeds its rate from that window alone, with no
+    ///    EWMA lag. If the window held at least `RESPONSIVE_MIN_EFFECTIVE_SHARES` shares and the
+    ///    deviation clears the loosening bar (not tightening's [`TIGHTEN_MULTIPLIER`]), the belief moves
+    ///    the whole way to that estimate, bounded by [`RESPONSIVE_RESTART_MAX_STEP_RATIO`].
+    /// 3. **A restart.** When the last two evaluations' shares are at least
+    ///    [`RESPONSIVE_RESTART_MIN_RATIO`] times off the belief and [`RESPONSIVE_RESTART_Z`] standard
+    ///    deviations off it, with enough effective shares and at or above the seam, the estimate is
+    ///    re-seeded from those two evaluations and the belief moves the whole way to it.
+    /// 4. **The tightening clock after a restart.** Through a run of tightening retargets that began
+    ///    with a restart, the bar's window runs from the run's first move rather than restarting at
+    ///    each one, so the last stretch after a large rise isn't paced by the bar's reset.
+    ///
+    /// Every move is still `belief + g (estimate - belief)` with `0 < g <= 1`, so in the noise-free
+    /// limit the controller cannot diverge: `V = kappa^2 + c eps^2`, with `kappa` and `eps` the
+    /// estimate's and the belief's relative errors, never rises from one evaluation to the next for
+    /// `0 < c < (1 - alpha^2) / alpha^2`, `alpha` the EWMA's per-period decay.
+    pub fn responsive(mut self) -> Self {
+        self.responsive = true;
+        self
+    }
+
+    /// Whether the responsive changes are on.
+    pub fn is_responsive(&self) -> bool {
+        self.responsive
     }
 
     /// Re-anchors the silence bound on a newly declared hashrate, such as the `nominal_hash_rate`
@@ -813,6 +888,7 @@ impl VardiffState {
         hashrate: f32,
         target: &Target,
         shares_per_minute: f32,
+        reseed_spm: Option<f64>,
     ) -> (f64, f32) {
         // Smooth a *rate*, not a raw count. `try_vardiff` is not called on a fixed cadence, so
         // folding the count directly would make the estimate scale with however long the caller
@@ -825,7 +901,10 @@ impl VardiffState {
 
         // An unseeded EWMA takes the first observation whole; blending against a zero prior would
         // start every channel with a fictitious idle period.
-        self.rate = if self.rate_seeded {
+        // A responsive restart re-seeds the rate from its own window instead of blending.
+        self.rate = if let Some(reseed) = reseed_spm {
+            reseed
+        } else if self.rate_seeded {
             let alpha = self.ewma_alpha(dt_secs, shares_per_minute);
             alpha * self.rate + (1.0 - alpha) * observed_spm
         } else {
@@ -992,10 +1071,14 @@ impl VardiffState {
     /// [`VardiffState::prospective_fire_run`], so a run of same-direction moves accelerates and a
     /// reversal starts over.
     fn partial_retarget(&self, estimate: f32, current: f32, fire_run: u32) -> f32 {
-        let step_fraction = (STEP_FRACTION_BASE
-            + STEP_FRACTION_GROWTH * (fire_run.saturating_sub(1)) as f32)
-            .min(STEP_FRACTION_MAX);
-        current + step_fraction * (estimate - current)
+        current + self.step_fraction(fire_run) * (estimate - current)
+    }
+
+    /// The step fraction a retarget run of `fire_run` takes: [`STEP_FRACTION_BASE`], growing by
+    /// [`STEP_FRACTION_GROWTH`] a repeat, at most [`STEP_FRACTION_MAX`].
+    fn step_fraction(&self, fire_run: u32) -> f32 {
+        (STEP_FRACTION_BASE + STEP_FRACTION_GROWTH * (fire_run.saturating_sub(1)) as f32)
+            .min(STEP_FRACTION_MAX)
     }
 
     /// What the retarget run would become if this evaluation's move reaches the wire.
@@ -1099,6 +1182,8 @@ impl Vardiff for VardiffState {
         self.consecutive_same_direction = 0;
         self.last_fire_direction = 0;
         self.consecutive_fires_same_direction = 0;
+        self.run_start_secs = None;
+        self.run_from_restart = false;
         Ok(())
     }
 
@@ -1208,6 +1293,8 @@ impl Vardiff for VardiffState {
         // only to an evaluation that saw no shares. An unanchored channel anchors to its opening
         // belief, which for a channel opened at its declared rate is the declaration.
         let pending_shares = self.shares_since_last_update;
+        let first_evaluation = !self.rate_seeded;
+        let previous_pending = self.previous_pending_shares;
         if let Some(previous) = self.previous_pending_shares {
             let (n, p) = (pending_shares as f64, previous as f64);
             if n + p > 0.0 {
@@ -1221,8 +1308,29 @@ impl Vardiff for VardiffState {
             self.declared_hashrate = hashrate;
         }
 
+        // Responsive mode: the last two evaluations' shares, and whether they warrant a restart.
+        let recent_shares = pending_shares as f64 + previous_pending.map_or(0.0, |p| p as f64);
+        let effective_recent = recent_shares / self.dispersion.max(1.0);
+        let dense = shares_per_minute >= SPARSE_SPM_SEAM;
+        let restart = self.responsive
+            && self.rate_seeded
+            && previous_pending.is_some()
+            && delta_time >= RESPONSIVE_RESTART_WINDOW * NOMINAL_TICK_SECS - 1
+            && dense
+            && {
+                let expected = RESPONSIVE_RESTART_WINDOW as f64 * shares_per_minute as f64;
+                let z = (recent_shares - expected) / (expected * self.dispersion.max(1.0)).sqrt();
+                let ratio = (recent_shares + 0.5) / expected;
+                recent_shares >= RESPONSIVE_MIN_EFFECTIVE_SHARES
+                    && effective_recent >= RESPONSIVE_MIN_EFFECTIVE_SHARES
+                    && z.abs() >= RESPONSIVE_RESTART_Z
+                    && (ratio >= RESPONSIVE_RESTART_MIN_RATIO
+                        || ratio <= 1.0 / RESPONSIVE_RESTART_MIN_RATIO)
+            };
+        let reseed = restart.then(|| recent_shares / RESPONSIVE_RESTART_WINDOW as f64);
+
         let (realized_share_per_min, estimated_hashrate) =
-            self.estimate(eval_dt, hashrate, target, shares_per_minute);
+            self.estimate(eval_dt, hashrate, target, shares_per_minute, reseed);
 
         debug!(
             target: "vardiff",
@@ -1252,12 +1360,37 @@ impl Vardiff for VardiffState {
 
         let tightening = estimated_hashrate > hashrate;
         let same_direction_run = self.note_direction(tightening);
-        let threshold = self.threshold(
-            delta_time,
+        // Responsive mode: through a tightening run that began with a restart, the bar's window runs
+        // from the run's first move.
+        let bar_window = match self.run_start_secs {
+            Some(start)
+                if self.responsive
+                    && tightening
+                    && self.run_from_restart
+                    && self.last_fire_direction == 1 =>
+            {
+                now.saturating_sub(start)
+            }
+            _ => delta_time,
+        };
+        let mut threshold = self.threshold(
+            bar_window,
             shares_per_minute,
             tightening,
             same_direction_run,
         );
+        // Responsive mode: a restart, or a fresh start on a precise first window that clears the
+        // loosening bar, is held to the loosening bar and moves the whole way.
+        let loosening_bar =
+            || self.threshold(delta_time, shares_per_minute, false, same_direction_run);
+        let full_step = restart
+            || (self.responsive
+                && first_evaluation
+                && pending_shares as f64 >= RESPONSIVE_MIN_EFFECTIVE_SHARES
+                && hashrate_delta_percentage as f64 >= loosening_bar());
+        if full_step {
+            threshold = threshold.min(loosening_bar());
+        }
         self.last_threshold_pct = Some(threshold);
 
         debug!(
@@ -1325,16 +1458,43 @@ impl Vardiff for VardiffState {
         // what the run becomes if this move reaches the wire, and it is committed below only once
         // that is known. See `prospective_fire_run` for why the two cannot be one step.
         let fire_run = self.prospective_fire_run(tightening);
-        new_hashrate = self.partial_retarget(new_hashrate, hashrate, fire_run);
+        // Responsive mode: a precise tightening move's step grows with how far the evidence clears
+        // the bar; a full step goes the whole way. Any other move is the usual partial step.
+        let precise = tightening && dense && effective_recent >= RESPONSIVE_MIN_EFFECTIVE_SHARES;
+        let step_ratio = if !self.responsive {
+            MAX_STEP_RATIO
+        } else if full_step {
+            RESPONSIVE_RESTART_MAX_STEP_RATIO
+        } else if precise {
+            RESPONSIVE_MAX_STEP_RATIO
+        } else {
+            MAX_STEP_RATIO
+        };
+        new_hashrate = if self.responsive && (full_step || precise) {
+            let step_fraction = if full_step {
+                1.0
+            } else {
+                let base = self.step_fraction(fire_run);
+                let clears = if threshold > 0.0 {
+                    hashrate_delta_percentage as f64 / threshold
+                } else {
+                    1.0
+                };
+                (base as f64 * clears).min(1.0) as f32
+            };
+            hashrate + step_fraction * (new_hashrate - hashrate)
+        } else {
+            self.partial_retarget(new_hashrate, hashrate, fire_run)
+        };
 
         // Bound the move itself, in both directions. One window of evidence does not warrant an
         // unbounded change of belief, however large the deviation it reports.
-        let bounded = new_hashrate.clamp(hashrate / MAX_STEP_RATIO, hashrate * MAX_STEP_RATIO);
+        let bounded = new_hashrate.clamp(hashrate / step_ratio, hashrate * step_ratio);
         if bounded != new_hashrate {
             debug!(
                 target: "vardiff",
                 "Move bounded to {:.0}x per evaluation: {:.2} -> {:.2} H/s",
-                MAX_STEP_RATIO,
+                step_ratio,
                 new_hashrate,
                 bounded,
             );
@@ -1386,6 +1546,13 @@ impl Vardiff for VardiffState {
 
         // Past every floor and clamp, so this move is going out. Only now does it count toward the
         // run that sizes the next step.
+        let direction: i8 = if tightening { 1 } else { -1 };
+        if self.responsive
+            && (direction != self.last_fire_direction || self.run_start_secs.is_none())
+        {
+            self.run_start_secs = Some(now);
+            self.run_from_restart = restart;
+        }
         self.commit_fire(tightening);
         self.rescale_ewma(new_hashrate, hashrate);
         self.set_timestamp_of_last_update(now);
