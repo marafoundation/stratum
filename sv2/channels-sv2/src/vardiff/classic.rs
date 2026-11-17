@@ -368,18 +368,14 @@ pub(crate) const EWMA_TAU_SECS: u64 = 360;
 /// estimator's memories.
 pub(crate) const DISPERSION_TAU_SECS: f64 = 1800.0;
 
-/// Responsive mode ([`VardiffState::responsive`]): the fewest shares, counted at their measured
-/// dispersion, that let a move act on the evidence's size rather than on the fixed step.
+/// Responsive mode ([`VardiffState::responsive`]): the fewest shares a window must hold before the
+/// controller moves the whole way on it, in a fresh start or a restart.
 ///
-/// The responsive changes act on how far the evidence clears the bar, and a large ratio is not the
-/// same as precise evidence: two minutes after a silence, or a burst of clustered shares at a sparse
-/// rate, read as overwhelming while carrying little information. Sixteen shares put a rate estimate
-/// within about `1/sqrt(16) = 25%`. Counted as `shares / max(1, dispersion)`, so clustered shares count
-/// for less.
+/// A large ratio is not the same as precise evidence: two minutes after a silence, or a burst of
+/// clustered shares at a sparse rate, read as overwhelming while carrying little information. Sixteen
+/// shares put a rate estimate within about `1/sqrt(16) = 25%`. A restart counts them as
+/// `shares / max(1, dispersion)`, so clustered shares count for less.
 pub(crate) const RESPONSIVE_MIN_EFFECTIVE_SHARES: f64 = 16.0;
-
-/// Responsive mode: the bound on a move that acts on precise evidence, in place of [`MAX_STEP_RATIO`].
-pub(crate) const RESPONSIVE_MAX_STEP_RATIO: f32 = 4.0;
 
 /// Responsive mode: the bound on a fresh start or a restart, which move the whole way to an estimate
 /// taken from a clean window.
@@ -624,22 +620,20 @@ impl VardiffState {
     /// -- the EWMA on the share rate, the rescale after a retarget, and every move a part of the way
     /// toward the estimate -- and change when and how far it moves:
     ///
-    /// 1. **The step grows with the evidence.** A move takes the usual step fraction times how far the
-    ///    deviation clears the bar, at most the whole way, bounded by [`RESPONSIVE_MAX_STEP_RATIO`]. At
-    ///    the bar it is the usual step. Only for a tightening move with at least
-    ///    [`RESPONSIVE_MIN_EFFECTIVE_SHARES`] effective shares in the last two evaluations, at or above
-    ///    [`SPARSE_SPM_SEAM`]; any other move takes the usual step and bound.
-    /// 2. **A fresh start.** A channel's first evaluation seeds its rate from that window alone, with no
+    /// 1. **A fresh start.** A channel's first evaluation seeds its rate from that window alone, with no
     ///    EWMA lag. If the window held at least `RESPONSIVE_MIN_EFFECTIVE_SHARES` shares and the
     ///    deviation clears the loosening bar (not tightening's [`TIGHTEN_MULTIPLIER`]), the belief moves
     ///    the whole way to that estimate, bounded by [`RESPONSIVE_RESTART_MAX_STEP_RATIO`].
-    /// 3. **A restart.** When the last two evaluations' shares are at least
+    /// 2. **A restart.** When the last two evaluations' shares are at least
     ///    [`RESPONSIVE_RESTART_MIN_RATIO`] times off the belief and [`RESPONSIVE_RESTART_Z`] standard
-    ///    deviations off it, with enough effective shares and at or above the seam, the estimate is
-    ///    re-seeded from those two evaluations and the belief moves the whole way to it.
-    /// 4. **The tightening clock after a restart.** Through a run of tightening retargets that began
+    ///    deviations off it, with at least `RESPONSIVE_MIN_EFFECTIVE_SHARES` effective shares and at or
+    ///    above [`SPARSE_SPM_SEAM`], the estimate is re-seeded from those two evaluations and the belief
+    ///    moves the whole way to it, bounded by `RESPONSIVE_RESTART_MAX_STEP_RATIO`.
+    /// 3. **The tightening clock after a restart.** Through a run of tightening retargets that began
     ///    with a restart, the bar's window runs from the run's first move rather than restarting at
     ///    each one, so the last stretch after a large rise isn't paced by the bar's reset.
+    ///
+    /// Every other move takes the usual partial step and [`MAX_STEP_RATIO`] bound.
     ///
     /// Every move is still `belief + g (estimate - belief)` with `0 < g <= 1`, so in the noise-free
     /// limit the controller cannot diverge: `V = kappa^2 + c eps^2`, with `kappa` and `eps` the
@@ -1071,14 +1065,10 @@ impl VardiffState {
     /// [`VardiffState::prospective_fire_run`], so a run of same-direction moves accelerates and a
     /// reversal starts over.
     fn partial_retarget(&self, estimate: f32, current: f32, fire_run: u32) -> f32 {
-        current + self.step_fraction(fire_run) * (estimate - current)
-    }
-
-    /// The step fraction a retarget run of `fire_run` takes: [`STEP_FRACTION_BASE`], growing by
-    /// [`STEP_FRACTION_GROWTH`] a repeat, at most [`STEP_FRACTION_MAX`].
-    fn step_fraction(&self, fire_run: u32) -> f32 {
-        (STEP_FRACTION_BASE + STEP_FRACTION_GROWTH * (fire_run.saturating_sub(1)) as f32)
-            .min(STEP_FRACTION_MAX)
+        let step_fraction = (STEP_FRACTION_BASE
+            + STEP_FRACTION_GROWTH * (fire_run.saturating_sub(1)) as f32)
+            .min(STEP_FRACTION_MAX);
+        current + step_fraction * (estimate - current)
     }
 
     /// What the retarget run would become if this evaluation's move reaches the wire.
@@ -1458,31 +1448,14 @@ impl Vardiff for VardiffState {
         // what the run becomes if this move reaches the wire, and it is committed below only once
         // that is known. See `prospective_fire_run` for why the two cannot be one step.
         let fire_run = self.prospective_fire_run(tightening);
-        // Responsive mode: a precise tightening move's step grows with how far the evidence clears
-        // the bar; a full step goes the whole way. Any other move is the usual partial step.
-        let precise = tightening && dense && effective_recent >= RESPONSIVE_MIN_EFFECTIVE_SHARES;
-        let step_ratio = if !self.responsive {
-            MAX_STEP_RATIO
-        } else if full_step {
+        // Responsive mode: a fresh start or a restart moves the whole way, under its own bound.
+        let step_ratio = if full_step {
             RESPONSIVE_RESTART_MAX_STEP_RATIO
-        } else if precise {
-            RESPONSIVE_MAX_STEP_RATIO
         } else {
             MAX_STEP_RATIO
         };
-        new_hashrate = if self.responsive && (full_step || precise) {
-            let step_fraction = if full_step {
-                1.0
-            } else {
-                let base = self.step_fraction(fire_run);
-                let clears = if threshold > 0.0 {
-                    hashrate_delta_percentage as f64 / threshold
-                } else {
-                    1.0
-                };
-                (base as f64 * clears).min(1.0) as f32
-            };
-            hashrate + step_fraction * (new_hashrate - hashrate)
+        new_hashrate = if full_step {
+            hashrate + (new_hashrate - hashrate)
         } else {
             self.partial_retarget(new_hashrate, hashrate, fire_run)
         };

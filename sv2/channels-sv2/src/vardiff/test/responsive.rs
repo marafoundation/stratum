@@ -167,3 +167,25 @@ fn a_silence_eases_no_faster_than_the_default_allows() {
         }
     }
 }
+
+/// A change too small to restart, here a 1.5x rise, is handled exactly as the default handles it:
+/// outside a fresh start or a restart, every move is the default's partial step and 2x bound.
+#[test]
+fn a_change_below_the_restart_is_handled_as_the_default_handles_it() {
+    for spm in [6.0, 30.0] {
+        let mut responsive = Channel::new(true, TRUE_HASHRATE, spm);
+        let mut default = Channel::new(false, TRUE_HASHRATE, spm);
+        for minute in 0..240 {
+            let h = if minute < 60 {
+                TRUE_HASHRATE
+            } else {
+                1.5 * TRUE_HASHRATE
+            };
+            assert_eq!(
+                responsive.tick(h).to_bits(),
+                default.tick(h).to_bits(),
+                "the modes diverged at minute {minute} at {spm} spm"
+            );
+        }
+    }
+}
