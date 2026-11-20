@@ -392,6 +392,25 @@ pub(crate) const RESPONSIVE_RESTART_Z: f64 = 6.0;
 /// Responsive mode: the restart's window, in evaluation periods.
 const RESPONSIVE_RESTART_WINDOW: u64 = 2;
 
+/// Doubt ease ([`VardiffState::with_doubt`]): the drop CUSUM's alarm level, in nats. A one-sided
+/// Poisson CUSUM for a halving of the share rate against the belief at its last neutral point.
+/// At 3.5, a steady channel at 6 shares a minute alarms about once every three hours.
+const DOUBT_THRESHOLD_NATS: f64 = 3.5;
+
+/// Doubt ease: how far an alarm eases the belief, as a ratio. Never below the silence floor.
+const DOUBT_EASE_RATIO: f64 = 0.5;
+
+/// Doubt ease state: a one-sided CUSUM for a drop, and the ease it is holding, if any.
+#[derive(Debug, Clone)]
+struct DoubtState {
+    /// The CUSUM, in nats, divided by the measured dispersion.
+    cusum: f64,
+    /// The belief the CUSUM measures against: the belief at its last neutral point.
+    reference: Option<f64>,
+    /// The ratio of the ease being held, while one is.
+    held: Option<f64>,
+}
+
 use super::{
     clock::{Clock, SystemClock},
     error::VardiffError,
@@ -507,6 +526,10 @@ pub struct VardiffState {
     run_start_secs: Option<u64>,
     /// Responsive mode: whether the current retarget run began with a restart.
     run_from_restart: bool,
+    /// Doubt ease, when on. See [`VardiffState::with_doubt`].
+    doubt: Option<DoubtState>,
+    /// Doubt ease: the restart waits while an ease is held.
+    restart_paused: bool,
     /// Test-only: run the *validated champion's* sparse boundary instead of this one.
     ///
     /// Below [`SPARSE_SPM_SEAM`] the configuration the simulation framework selected does not apply
@@ -603,6 +626,8 @@ impl VardiffState {
             responsive: false,
             run_start_secs: None,
             run_from_restart: false,
+            doubt: None,
+            restart_paused: false,
             #[cfg(test)]
             champion_sparse_boundary: false,
             #[cfg(test)]
@@ -647,6 +672,30 @@ impl VardiffState {
     /// Whether the responsive changes are on.
     pub fn is_responsive(&self) -> bool {
         self.responsive
+    }
+
+    /// Turns on the doubt ease, on top of the responsive mode. Consuming, like [`Self::responsive`].
+    ///
+    /// Beside the controller runs a one-sided CUSUM for a drop: each evaluation adds
+    /// `(lambda / 2 - n * ln 2) / max(1, dispersion)`, where `n` is the evaluation's shares and
+    /// `lambda` the shares expected at the belief of its last neutral point, floored at zero. At
+    /// [`DOUBT_THRESHOLD_NATS`] the belief eases by [`DOUBT_EASE_RATIO`], not below the silence
+    /// floor, and the ease is held: the restart waits. When the CUSUM is back at zero the ease is
+    /// withdrawn to the controller's own estimate, never past the level before the ease nor below
+    /// the current belief.
+    pub fn with_doubt(mut self) -> Self {
+        self.doubt = Some(DoubtState { cusum: 0.0, reference: None, held: None });
+        self
+    }
+
+    /// Whether the doubt ease is on.
+    pub fn has_doubt(&self) -> bool {
+        self.doubt.is_some()
+    }
+
+    /// The doubt ease's CUSUM and whether it is holding an ease, for logging.
+    pub fn doubt_state(&self) -> Option<(f64, bool)> {
+        self.doubt.as_ref().map(|d| (d.cusum, d.held.is_some()))
     }
 
     /// Re-anchors the silence bound on a newly declared hashrate, such as the `nominal_hash_rate`
@@ -1192,6 +1241,91 @@ impl Vardiff for VardiffState {
         target: &Target,
         shares_per_minute: f32,
     ) -> Result<Option<f32>, VardiffError> {
+        if self.doubt.is_none() {
+            return self.frc_try_vardiff(hashrate, target, shares_per_minute);
+        }
+        let now = self.clock.now_secs()?;
+        // The doubt reads only evaluations the controller makes: the same early returns.
+        let evaluates = now
+            .checked_sub(self.timestamp_of_last_update)
+            .is_some_and(|delta| delta > MIN_EVALUATION_INTERVAL_SECS)
+            && shares_per_minute.is_finite()
+            && shares_per_minute > 0.0;
+        if !evaluates {
+            return self.frc_try_vardiff(hashrate, target, shares_per_minute);
+        }
+        let pending = self.shares_since_last_update as f64;
+        let eval_dt = now.saturating_sub(self.timestamp_of_last_evaluation).max(1) as f64;
+        let min_hashrate = if self.min_allowed_hashrate.is_finite() && self.min_allowed_hashrate > 0.0 {
+            self.min_allowed_hashrate
+        } else {
+            DEFAULT_MIN_HASHRATE
+        };
+        let belief = if hashrate.is_finite() { hashrate.max(min_hashrate) } else { min_hashrate };
+        let (reference, held) = {
+            let d = self.doubt.as_mut().expect("checked above");
+            (*d.reference.get_or_insert(belief as f64), d.held)
+        };
+
+        // The controller's own rule, unchanged, with its restart waiting while an ease is held.
+        self.restart_paused = held.is_some() && self.responsive;
+        let moved = self.frc_try_vardiff(hashrate, target, shares_per_minute);
+        self.restart_paused = false;
+        let moved = moved?;
+        let after = moved.unwrap_or(belief);
+        let after64 = after as f64;
+
+        let lambda = shares_per_minute as f64 * eval_dt / 60.0 * reference / belief as f64;
+        let dispersion = self.dispersion.max(1.0);
+        let rate = self.rate;
+        let silent_floor = if self.declared_hashrate > 0.0 {
+            (self.declared_hashrate as f64 / MAX_SILENT_DISPLACEMENT as f64).min(after64)
+        } else {
+            0.0
+        };
+        let d = self.doubt.as_mut().expect("checked above");
+        d.cusum = (d.cusum + (lambda / 2.0 - pending * std::f64::consts::LN_2) / dispersion).max(0.0);
+        let mut ratio = None;
+        if d.held.is_none() && d.cusum >= DOUBT_THRESHOLD_NATS {
+            let to = (after64 * DOUBT_EASE_RATIO).max(silent_floor);
+            if to < after64 {
+                ratio = Some(to / after64);
+                d.held = ratio;
+                debug!(target: "vardiff", "Doubt: CUSUM {:.2} nats, easing {:.2} -> {:.2} H/s", d.cusum, after, to);
+            }
+        } else if let (Some(h), true) = (d.held, d.cusum == 0.0) {
+            // Withdraw to the controller's own estimate at the current target, at most back to the
+            // level before the ease and never below the current belief.
+            let estimate = after64 * rate / shares_per_minute as f64;
+            let to = after64.max((after64 / h).min(estimate));
+            ratio = (to > after64).then(|| to / after64);
+            d.held = None;
+            debug!(target: "vardiff", "Doubt: withdrawn, {:.2} -> {:.2} H/s", after, to);
+        }
+        if d.cusum == 0.0 && d.held.is_none() {
+            d.reference = Some(after64 * ratio.unwrap_or(1.0));
+        }
+        let Some(ratio) = ratio else {
+            return Ok(moved);
+        };
+        let out = ((after64 * ratio) as f32).max(min_hashrate);
+        if out == after {
+            return Ok(moved);
+        }
+        self.rescale_ewma(out, after);
+        self.set_timestamp_of_last_update(now);
+        Ok(Some(out))
+    }
+}
+
+impl VardiffState {
+    /// The controller's own evaluation: [`Vardiff::try_vardiff`] without the doubt ease.
+    fn frc_try_vardiff(
+        &mut self,
+        hashrate: f32,
+        target: &Target,
+        shares_per_minute: f32,
+    ) -> Result<Option<f32>, VardiffError> {
         let now = self.clock.now_secs()?;
 
         let delta_time = match now.checked_sub(self.timestamp_of_last_update) {
@@ -1303,6 +1437,7 @@ impl Vardiff for VardiffState {
         let effective_recent = recent_shares / self.dispersion.max(1.0);
         let dense = shares_per_minute >= SPARSE_SPM_SEAM;
         let restart = self.responsive
+            && !self.restart_paused
             && self.rate_seeded
             && previous_pending.is_some()
             && delta_time >= RESPONSIVE_RESTART_WINDOW * NOMINAL_TICK_SECS - 1
