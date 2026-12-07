@@ -188,3 +188,48 @@ fn test_new_with_min_rejects_unusable_floor() {
         );
     }
 }
+
+// A window at least WINDOW_RESTART_SECS old that reads below the current hashrate, without
+// clearing the threshold, is restarted on the loosening side and the belief is left alone.
+fn evaluate_window(shares: u32, secs: u64, spm: f32) -> (Option<f32>, u32) {
+    let hashrate = 1.0e14_f32;
+    let target = hash_rate_to_target(hashrate.into(), spm.into()).unwrap();
+    let mut vardiff = new_test_vardiff_state().expect("Failed to create VardiffState");
+    simulate_shares_and_wait(&mut vardiff, shares, secs);
+    let result = vardiff
+        .try_vardiff(hashrate, &target, spm)
+        .expect("try_vardiff failed");
+    (result, vardiff.shares_since_last_update())
+}
+
+#[test]
+fn test_window_restart_on_the_loosening_side() {
+    // 6 spm for 7200 s expects 720 shares; 648 reads 10% low, inside the 15% rung.
+    let (result, shares) = evaluate_window(648, 7200, 6.0);
+    assert!(result.is_none(), "10% low must not update");
+    assert_eq!(shares, 0, "a low window at least 7200 s old must restart");
+}
+
+#[test]
+fn test_window_not_restarted_before_its_age() {
+    // 7140 s at 6 spm expects 714 shares; 643 reads 10% low.
+    let (result, shares) = evaluate_window(643, 7140, 6.0);
+    assert!(result.is_none());
+    assert_eq!(shares, 643, "a window under 7200 s must not restart");
+}
+
+#[test]
+fn test_window_not_restarted_on_the_tightening_side() {
+    // 792 shares in 7200 s at 6 spm reads 10% high.
+    let (result, shares) = evaluate_window(792, 7200, 6.0);
+    assert!(result.is_none());
+    assert_eq!(shares, 792, "a window reading high must not restart");
+}
+
+#[test]
+fn test_window_not_restarted_below_the_rate_floor() {
+    // 5 spm for 7200 s expects 600 shares; 540 reads 10% low.
+    let (result, shares) = evaluate_window(540, 7200, 5.0);
+    assert!(result.is_none());
+    assert_eq!(shares, 540, "below 6 spm the window must not restart");
+}
