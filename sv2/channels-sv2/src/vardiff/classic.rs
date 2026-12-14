@@ -5,6 +5,22 @@ use tracing::debug;
 /// Default minimum hashrate (H/s) if not specified.
 const DEFAULT_MIN_HASHRATE: f32 = 1.0;
 
+/// Age, in seconds, past which a window reading below the current hashrate is restarted.
+///
+/// The share rate is measured over the window since the last counter reset, and an
+/// evaluation that doesn't update leaves that window growing. On a channel that keeps
+/// submitting, it can grow for hours, and then a slowdown takes a growing time to cross the
+/// easing threshold: about 0.43 times the window's age for a halving from an on-target window.
+/// Restarting a window that reads low, once it's this old, limits how much history a
+/// slowdown has to outweigh. It doesn't bound the window's age: a window that reads at or
+/// above the current hashrate keeps growing until the next update.
+const WINDOW_RESTART_SECS: u64 = 7200;
+
+/// Configured share rate, in shares per minute, below which windows are not restarted.
+///
+/// The restart was evaluated from this rate up; below it, the window is left as it is.
+const WINDOW_RESTART_MIN_SHARES_PER_MINUTE: f32 = 6.0;
+
 use super::{error::VardiffError, Vardiff};
 
 /// Represents the dynamic state for a variable difficulty (Vardiff) connection.
@@ -218,6 +234,19 @@ impl Vardiff for VardiffState {
         };
 
         if !should_update {
+            // Restart only a window that reads below the current hashrate: that is the side
+            // on which an old window delays easing. The belief is left unchanged.
+            if new_hashrate < hashrate
+                && delta_time >= WINDOW_RESTART_SECS
+                && shares_per_minute >= WINDOW_RESTART_MIN_SHARES_PER_MINUTE
+            {
+                debug!(
+                    target: "vardiff",
+                    "Restarting a {}s window that reads below the current hashrate",
+                    delta_time
+                );
+                self.reset_counter()?;
+            }
             return Ok(None);
         }
 
