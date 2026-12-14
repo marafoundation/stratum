@@ -1,8 +1,10 @@
 /// Classic implementation test suite
 use crate::vardiff::test::{
-    simulate_shares_and_wait, TEST_MIN_ALLOWED_HASHRATE, TEST_SHARES_PER_MINUTE,
+    simulate_shares_and_wait, TEST_INITIAL_HASHRATE, TEST_MIN_ALLOWED_HASHRATE,
+    TEST_SHARES_PER_MINUTE,
 };
 use crate::{target::hash_rate_to_target, vardiff::VardiffError, VardiffState};
+use bitcoin::Target;
 
 use super::{
     test_backwards_clock_step_reanchors_window, test_increment_and_reset_shares,
@@ -187,4 +189,79 @@ fn test_new_with_min_rejects_unusable_floor() {
             "min_allowed_hashrate {min} from input {bad} is unusable as a baseline"
         );
     }
+}
+
+// Upstream stratum issue 2526: a job keeps its target after a retarget, so a share on an older job is worth that
+// job's difficulty. With the channel now at difficulty 2, one share from the difficulty-1 job and
+// one from the difficulty-2 job are 3 units of work, not the 4 that counting them both at the
+// current target infers, so the estimate is 3/4 of the one from two difficulty-2 shares.
+#[test]
+fn test_try_vardiff_credits_shares_at_their_job_target() {
+    let mut difficulty_2 = [0u8; 32];
+    difficulty_2[6] = 1; // 2^200
+    let difficulty_2 = Target::from_be_bytes(difficulty_2);
+    let mut difficulty_1 = [0u8; 32];
+    difficulty_1[6] = 2; // 2^201
+    let difficulty_1 = Target::from_be_bytes(difficulty_1);
+
+    let estimate = |job_targets: &[Target]| {
+        let mut vardiff = new_test_vardiff_state().expect("Failed to create VardiffState");
+        for job_target in job_targets {
+            vardiff.increment_shares_since_last_update_at_target(job_target);
+        }
+        simulate_shares_and_wait(&mut vardiff, 0, 60);
+        // about 4x either estimate, so both clear the 60% threshold at 60s
+        let new_hashrate = vardiff
+            .try_vardiff(1e16, &difficulty_2, TEST_SHARES_PER_MINUTE)
+            .expect("try_vardiff failed")
+            .expect("Hashrate should update");
+        assert_eq!(vardiff.shares_since_last_update(), 0);
+        new_hashrate
+    };
+
+    let mixed = estimate(&[difficulty_1, difficulty_2]);
+    let current = estimate(&[difficulty_2, difficulty_2]);
+    let ratio = mixed / current;
+    assert!((ratio - 0.75).abs() < 1e-6, "ratio {ratio}");
+}
+
+// A share tagged with the current target is credited exactly as an untagged share. At 1 GH/s
+// the difficulty does not sum exactly in f64, so dividing a running sum of 30 difficulties by
+// one gives slightly more than 30 shares, and `hash_rate_from_target` truncates that to 0.5% off.
+#[test]
+fn test_try_vardiff_shares_at_current_target_match_untagged() {
+    for hashrate in [TEST_INITIAL_HASHRATE, 1e9] {
+        let target = hash_rate_to_target(hashrate.into(), TEST_SHARES_PER_MINUTE.into()).unwrap();
+        for shares in [1, 7, 10, 30, 60, 1000] {
+            let mut untagged = new_test_vardiff_state().expect("Failed to create VardiffState");
+            let mut tagged = new_test_vardiff_state().expect("Failed to create VardiffState");
+            for _ in 0..shares {
+                tagged.increment_shares_since_last_update_at_target(&target);
+            }
+            simulate_shares_and_wait(&mut untagged, shares, 60);
+            simulate_shares_and_wait(&mut tagged, 0, 60);
+            let tagged_result = tagged
+                .try_vardiff(hashrate, &target, TEST_SHARES_PER_MINUTE)
+                .expect("try_vardiff failed");
+            let untagged_result = untagged
+                .try_vardiff(hashrate, &target, TEST_SHARES_PER_MINUTE)
+                .expect("try_vardiff failed");
+            assert_eq!(
+                tagged_result, untagged_result,
+                "{hashrate} H/s, {shares} shares"
+            );
+        }
+    }
+}
+
+#[test]
+fn replacing_count_discards_previous_work() {
+    let mut state = new_test_vardiff_state().unwrap();
+    let target = hash_rate_to_target(1e14, 6.0).unwrap();
+    for _ in 0..30 {
+        state.increment_shares_since_last_update_at_target(&target);
+    }
+    state.set_shares_since_last_update(0);
+    simulate_shares_and_wait(&mut state, 0, 300);
+    assert_eq!(state.try_vardiff(9e12, &target, 6.0).unwrap(), Some(9e12_f32 / 3.0));
 }
