@@ -13,11 +13,15 @@ use super::{error::VardiffError, Vardiff};
 #[derive(Debug)]
 pub struct VardiffState {
     /// Count of shares received since the last difficulty adjustment.
-    pub shares_since_last_update: u32,
+    shares_since_last_update: u32,
     /// Unix timestamp (seconds) of the last difficulty adjustment.
     pub timestamp_of_last_update: u64,
     /// The lowest hashrate (H/s) the system will allow; values below this are clamped.
     pub min_allowed_hashrate: f32,
+    /// Common unit for summing work over all tagged submissions in the window.
+    reference_target: Option<Target>,
+    tagged_count: u32,
+    shares_in_reference_units: f64,
 }
 
 impl VardiffState {
@@ -51,13 +55,44 @@ impl VardiffState {
             shares_since_last_update: 0,
             timestamp_of_last_update: timestamp_secs,
             min_allowed_hashrate,
+            reference_target: None,
+            tagged_count: 0,
+            shares_in_reference_units: 0.0,
         })
     }
 
-    /// Sets the count of shares since the last update.
+    /// Replaces the window with this many untagged shares.
     pub fn set_shares_since_last_update(&mut self, shares_since_last_update: u32) {
         self.shares_since_last_update = shares_since_last_update;
+        self.reference_target = None;
+        self.tagged_count = 0;
+        self.shares_in_reference_units = 0.0;
     }
+
+    /// Increments the share counter for a share validated against `job_target`, the target of
+    /// the job it was submitted on. A job keeps its target after a retarget, so
+    /// [`Vardiff::try_vardiff`] credits this share at its job's difficulty, not the current one.
+    pub fn increment_shares_since_last_update_at_target(&mut self, job_target: &Target) {
+        self.shares_since_last_update += 1;
+        let reference = *self.reference_target.get_or_insert(*job_target);
+        self.tagged_count += 1;
+        self.shares_in_reference_units += share_weight(*job_target, reference);
+    }
+}
+
+// A qualifying hash lies in the inclusive range from zero through the target.
+fn share_weight(job_target: Target, reference: Target) -> f64 {
+    if job_target == reference {
+        return 1.0;
+    }
+    fn qualifying_outcomes(target: Target) -> f64 {
+        target
+            .to_be_bytes()
+            .iter()
+            .fold(0.0, |n, byte| n * 256.0 + f64::from(*byte))
+            + 1.0
+    }
+    qualifying_outcomes(reference) / qualifying_outcomes(job_target)
 }
 
 impl Vardiff for VardiffState {
@@ -166,8 +201,14 @@ impl Vardiff for VardiffState {
             min_hashrate
         };
 
-        let realized_share_per_min =
-            self.shares_since_last_update as f64 / (delta_time as f64 / 60.0);
+        // Each share in current-target units: a share on a job at another target is worth that
+        // job's difficulty over the current one, the work share accounting credits it with.
+        let untagged = self.shares_since_last_update - self.tagged_count;
+        let equivalent_shares = f64::from(untagged)
+            + self.reference_target.map_or(0.0, |reference| {
+                self.shares_in_reference_units * share_weight(reference, *target)
+            });
+        let realized_share_per_min = equivalent_shares / (delta_time as f64 / 60.0);
 
         debug!(
             target: "vardiff",
